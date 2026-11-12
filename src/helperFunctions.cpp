@@ -28,10 +28,13 @@
  */
 
 #include <cassert>
+#include <cctype>
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <iterator>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <sstream>
 #include <fstream>
@@ -51,8 +54,9 @@ std::string isaSpace::extractAttributeName(const TokenAttibuteListPair &tokenAnd
 	auto tokenIt = std::find_if(
 		tokenAndAttrList.attributeList.cbegin(),
 		tokenAndAttrList.attributeList.cend(),
-		[tokenAndAttrList](const std::string &eachAttr) {
-			return std::equal( tokenAndAttrList.tokenName.cbegin(), tokenAndAttrList.tokenName.cend(), eachAttr.cbegin() );
+		[&tokenAndAttrList](const std::string &eachAttr) {
+			// compare() stops at the end of an attribute shorter than the token, unlike std::equal
+			return eachAttr.compare(0, tokenAndAttrList.tokenName.size(), tokenAndAttrList.tokenName) == 0;
 		}
 	);
 	if ( tokenIt == tokenAndAttrList.attributeList.cend() ) {
@@ -67,7 +71,8 @@ std::string isaSpace::extractAttributeName(const TokenAttibuteListPair &tokenAnd
 	);
 	// deal with any escaped ';' delimiters
 	std::advance(tokenIt, 1);
-	while ( (attributeField.back() == attrDelimEscape) && ( tokenIt != tokenAndAttrList.attributeList.cend() ) ) {
+	// an empty value (e.g., "Parent=") has no last character to test
+	while ( !attributeField.empty() && (attributeField.back() == attrDelimEscape) && ( tokenIt != tokenAndAttrList.attributeList.cend() ) ) {
 		attributeField.push_back(attrDelimiter);
 		std::copy(
 			tokenIt->cbegin(),
@@ -123,6 +128,7 @@ std::unordered_map< std::string, std::vector<ExonGroup> > isaSpace::parseGFF(con
 	std::string gffLine;
 	std::fstream gffStream(gffFileName, std::ios::in);
 	std::string currentGeneName;
+	std::string currentChromosome;
 	std::string currentStrandedChromosome;
 	char currentStrandID{'+'};
 	std::vector<std::string> exonLines;
@@ -135,26 +141,27 @@ std::unordered_map< std::string, std::vector<ExonGroup> > isaSpace::parseGFF(con
 		if (gffFields.at(0) == "FAIL") {
 			continue;
 		}
-		if (gffFields.at(typeIDidx) == "exon") {
+		// exons on a chromosome other than that of the current mRNA are skipped
+		if ( (gffFields.at(typeIDidx) == "exon") && (gffFields.front() == currentChromosome) ) {
 			exonLines.emplace_back(gffLine);
 			continue;
 		}
-		if (gffFields.at(2) == "mRNA") {
+		if (gffFields.at(typeIDidx) == "mRNA") {
 			std::string thisGeneName{extractParentName( gffFields.back() )};
-			if (thisGeneName == currentGeneName) {
+			// another transcript of the current gene
+			if ( !thisGeneName.empty() && (thisGeneName == currentGeneName) ) {
 				continue;
 			}
-			if ( currentGeneName.empty() ) { // first mRNA in the file
-				currentGeneName           = thisGeneName;
-				currentStrandID           = (gffFields.at(strandIDidx) == "-" ? '-' : '+');
-				currentStrandedChromosome = gffFields.front() + currentStrandID;
-				continue;
+			// a new gene starts; save the current one if it has a name and exons
+			if ( !currentGeneName.empty() && !exonLines.empty() ) {
+				result[currentStrandedChromosome].emplace_back(currentGeneName, currentStrandID, exonLines);
 			}
-			result[currentStrandedChromosome].emplace_back(currentGeneName, currentStrandID, exonLines);
-			currentStrandID           = (gffFields.at(strandIDidx) == "-" ? '-' : '+');
-			currentStrandedChromosome = gffFields.front() + currentStrandID;
-			currentGeneName           = thisGeneName;
+			// exons collected without a named gene (before the first mRNA or after an mRNA without a Parent) are dropped here
 			exonLines.clear();
+			currentStrandID           = (gffFields.at(strandIDidx) == "-" ? '-' : '+');
+			currentChromosome         = gffFields.front();
+			currentStrandedChromosome = currentChromosome + currentStrandID;
+			currentGeneName           = thisGeneName;
 		}
 	}
 	if ( ( !exonLines.empty() ) && ( !currentGeneName.empty() ) ) {
@@ -173,6 +180,11 @@ std::vector<std::vector<float>::const_iterator> isaSpace::getPeaks(const std::ve
 		result.push_back(localPeakIt);
 		peakIt = peakEndIt;
 	}
+	// a series that ends inside a peak never reaches the search that returns the end iterator,
+	//   so add the end sentinel that callers rely on
+	if ( !result.empty() && ( result.back() != values.cend() ) ) {
+		result.push_back( values.cend() );
+	}
 
 	return result;
 }
@@ -187,22 +199,27 @@ std::vector<std::vector<float>::const_iterator> isaSpace::getValleys(const std::
 		result.push_back(localPeakIt);
 		peakIt = peakEndIt;
 	}
+	// a series that ends inside a valley never reaches the search that returns the end iterator,
+	//   so add the end sentinel that callers rely on
+	if ( !result.empty() && ( result.back() != values.cend() ) ) {
+		result.push_back( values.cend() );
+	}
 
 	return result;
 }
 
 std::vector<float> isaSpace::getReferenceMatchStatus(const std::vector<uint32_t> &cigar) {
 	// bam_cigar_op returns a 4-bit value, but only the first 10 are defined by the CIGAR spec
-	// I pretend that the remaining values consume nether reference nor read
+	// I pretend that the remaining values consume neither the reference nor the read
 	constexpr std::array<hts_pos_t, 16> referenceConsumption{
 		1, 0, 1, 1, 0,
 		0, 0, 1, 1, 0,
-		0, 0, 0, 0, 0, 0
+		0, 0, 0, 0, 0, 0,
 	};
 	constexpr std::array<float, 16> sequenceMatch{
 		1.0, 0.0, 0.0, 0.0, 0.0,
 		0.0, 0.0, 1.0, 0.0, 0.0,
-		0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+		0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
 	};
 	std::vector<float> referenceMatchStatus;
 	for (const auto &eachCIGAR : cigar) {
@@ -213,6 +230,42 @@ std::vector<float> isaSpace::getReferenceMatchStatus(const std::vector<uint32_t>
 		std::copy( currCIGARfield.cbegin(), currCIGARfield.cend(), std::back_inserter(referenceMatchStatus) );
 	}
 	return referenceMatchStatus;
+}
+
+std::vector<uint32_t> isaSpace::getCIGARstateVector(const std::unique_ptr<bam1_t, BAMrecordDeleter> &bamRecord) {
+	auto *cigarPtr = bam_get_cigar( bamRecord.get() );
+	std::vector<uint32_t> readCIGARstates;
+
+	for (uint32_t iCIGAR = 0; iCIGAR < bamRecord->core.n_cigar; ++iCIGAR) {
+		const auto currSize = readCIGARstates.size();
+		readCIGARstates.resize(
+			currSize + bam_cigar_oplen(cigarPtr[iCIGAR]),
+			bam_cigar_op(cigarPtr[iCIGAR])
+		);
+	}
+	return readCIGARstates;
+}
+
+std::vector<uint32_t> isaSpace::getCIGARfromState(const std::vector<uint32_t>::const_iterator &begin, const std::vector<uint32_t>::const_iterator &end) {
+	auto fieldStartIt = begin;
+	std::vector<uint32_t> cigar;
+	if (begin == end) {
+		return cigar;
+	}
+	while (true) {
+		// looking for an end of a run of equal values
+		// the resulting iterator points to the last element of the run or end()
+		const auto fieldEnd = std::adjacent_find( fieldStartIt, end, std::not_equal_to<>() );
+		if (fieldEnd == end) {
+			const uint32_t cigarFieldLength = std::distance(fieldStartIt, fieldEnd);
+			cigar.push_back( bam_cigar_gen( cigarFieldLength, *std::prev(fieldEnd) ) );
+			break;
+		}
+		const uint32_t cigarFieldLength = std::distance(fieldStartIt, fieldEnd) + 1;
+		cigar.push_back( bam_cigar_gen(cigarFieldLength, *fieldEnd) );
+		fieldStartIt = std::next(fieldEnd);
+	}
+	return cigar;
 }
 
 ReadExonCoverage isaSpace::getExonCoverageStats(const std::pair<BAMrecord, ExonGroup> &readAndExons) {
@@ -259,7 +312,7 @@ std::string isaSpace::stringifyExonCoverage(const ReadExonCoverage &readRecord, 
 		}
 	);
 	coverages.resize(std::max( 2UL, coverages.size() ) - 1);
-	coverages += "}";
+	coverages += '}';
 	std::string bestCoverages = std::accumulate(
 		readRecord.bestExonCoverageScores.cbegin(),
 		readRecord.bestExonCoverageScores.cend(),
@@ -269,7 +322,7 @@ std::string isaSpace::stringifyExonCoverage(const ReadExonCoverage &readRecord, 
 		}
 	);
 	bestCoverages.resize(std::max( 2UL, bestCoverages.size() ) - 1);
-	bestCoverages += "}";
+	bestCoverages += '}';
 	std::string result =  readRecord.readName                                 + separator
 						+ readRecord.chromosomeName                           + separator
 						+ readRecord.strand                                   + separator
@@ -380,136 +433,165 @@ ReadPortion isaSpace::parseRemappedReadName(const std::string &remappedReadName)
 		--trailerBeginIt;
 	}
 
-	result.originalName = std::string( remappedReadName.begin(), std::next(trailerBeginIt) ); // next because we advance back on '_'
+	// both separators must be present and each coordinate must be a non-empty run of digits
+	// std::stoul alone would accept a sign (wrapping negative numbers), leading white space, and trailing non-digits
+	const auto isDigitString = [](const std::string &field) {
+		return !field.empty() &&
+			std::all_of( field.cbegin(), field.cend(), [](char eachChar){ return std::isdigit( static_cast<unsigned char>(eachChar) ) != 0; } );
+	};
+	if ( (iRange < nStartEnd) || !isDigitString( startAndEndStrings.at(0) ) || !isDigitString( startAndEndStrings.at(1) ) ) {
+		return result;
+	}
 	try {
 		// start is in the back of the array because we are reading back to front
 		result.start = std::stoul( startAndEndStrings.at(1) );
 		result.end   = std::stoul( startAndEndStrings.at(0) );
-	} catch(const std::exception &invalid) {
-		result.originalName.clear();
-		result.start = 0;
-		result.end   = 0;
-		return result;
+	} catch(const std::out_of_range &) { // the only possible failure for a digit string
+		return ReadPortion{};
 	}
+	// the portion must be non-empty
+	if (result.start >= result.end) {
+		return ReadPortion{};
+	}
+	result.originalName = std::string( remappedReadName.begin(), std::next(trailerBeginIt) ); // next because we advance back on '_'
 	return result;
 }
 
-std::unique_ptr<bam1_t, BAMrecordDeleter> isaSpace::modifyCIGAR(const ReadPortion &modRange, const std::unique_ptr<bam1_t, BAMrecordDeleter> &bamRecord) {
-	assert( (modRange.end >= modRange.start)
-		&& "ERROR: end of the range must be no smaller than the start");
-	assert( (bamRecord->core.n_cigar > 0)
-		&& "ERROR: CIGAR string is empty");
+std::unique_ptr<bam1_t, BAMrecordDeleter> isaSpace::exportModifiedBAMrecord(
+		const std::unique_ptr<bam1_t, BAMrecordDeleter> &oldBAMrecord, const std::string &newName, const hts_pos_t &newReferenceStart, const std::vector<uint32_t> &newCIGAR) {
 
-	constexpr std::array<uint32_t, 2>  mismatchKind{BAM_CDIFF, BAM_CSOFT_CLIP};
-	constexpr std::array<uint32_t, 10> readConsumption{1, 1, 0, 0, 1, 0, 0, 1, 1, 0};
-	constexpr std::array<uint32_t, 10> referenceConsumption{1, 0, 1, 1, 0, 0, 0, 1, 1, 0};
-	constexpr std::array<char, 16>     seqNT16str{'=', 'A', 'C', 'M', 'G', 'R', 'S', 'V', 'T', 'W', 'Y', 'H', 'K', 'D', 'B', 'N'};
-
-	std::vector<uint32_t> newCIGAR;
-	auto *oldCIGARptr = bam_get_cigar( bamRecord.get() );
-	const auto readLength{
-		static_cast<size_t>( bam_cigar2qlen(static_cast<int32_t>(bamRecord->core.n_cigar), oldCIGARptr) )
-	};
-	const uint32_t actualMismatchKind{mismatchKind.at(
-		static_cast<size_t>( (modRange.start == 0) || (modRange.end == readLength) ) 
-	)};
-
-	uint32_t iCIGAR{0};
-	uint32_t readConsumptionCounter{0};
-	// accumulate any elements before the replacement range start
-	while ( (readConsumptionCounter < modRange.start) && (iCIGAR < bamRecord->core.n_cigar) ) {
-		readConsumptionCounter += bam_cigar_oplen(oldCIGARptr[iCIGAR]) * readConsumption.at( bam_cigar_op(oldCIGARptr[iCIGAR]) );
-		newCIGAR.push_back(oldCIGARptr[iCIGAR]);
-		++iCIGAR;
-	}
-	// deal with over-shoot, if any
-	if (iCIGAR > 0) {
-		auto lastCIGARlen   = bam_cigar_oplen( newCIGAR.back() );
-		const auto overhang = readConsumptionCounter  -  std::min(static_cast<uint32_t>(modRange.start), readConsumptionCounter);
-
-		assert( (overhang < lastCIGARlen)
-			&& "ERROR: CIGAR field overhang is greater than the current field length");
-
-		lastCIGARlen   -= overhang;
-		lastCIGARlen    = bam_cigar_gen( lastCIGARlen, bam_cigar_op( newCIGAR.back() ) );
-		newCIGAR.back() = lastCIGARlen;
-		// I originally thought that I need to put the reference consumption counter back to modRange.start
-		// but that is not correct because I would have to add back the overhang to track reference consumption
-		// within the substitution range
-	}
-	uint32_t referenceConsumptionCounter{0};
-	while ( (readConsumptionCounter < modRange.end) && (iCIGAR < bamRecord->core.n_cigar) ) {
-		// the read consumption counter is necessary to calculate the remainder of a possible overshoot
-		readConsumptionCounter      += bam_cigar_oplen(oldCIGARptr[iCIGAR]) * readConsumption.at( bam_cigar_op(oldCIGARptr[iCIGAR]) );
-		referenceConsumptionCounter += bam_cigar_oplen(oldCIGARptr[iCIGAR]) * referenceConsumption.at( bam_cigar_op(oldCIGARptr[iCIGAR]) );
-		++iCIGAR;
-	}
-
-	// advance the reference start position if the unmapped region is at the beginning
-	hts_pos_t newRefPos{bamRecord->core.pos};
-	if (modRange.start == 0) {
-		newRefPos += referenceConsumptionCounter;
-	}
-	newCIGAR.push_back( bam_cigar_gen(modRange.end - modRange.start, actualMismatchKind) );
-
-	// only deal with the remainder if we are not at the read start;
-	// cannot be more than one past the end
-	if (iCIGAR > 0) {
-		const uint32_t currentCIGARlen{bam_cigar_oplen(oldCIGARptr[iCIGAR - 1])};
-		const uint32_t remainderCIGARlen =  readConsumptionCounter - std::min(static_cast<uint32_t>(modRange.end), readConsumptionCounter);
-		if (remainderCIGARlen > 0) {
-			newCIGAR.push_back( bam_cigar_gen( remainderCIGARlen, bam_cigar_op(oldCIGARptr[iCIGAR - 1]) ) );
-		}
-	}
-
-	while (iCIGAR < bamRecord->core.n_cigar) { // this iCIGAR is already past the previous one dealt with above
-		newCIGAR.push_back(oldCIGARptr[iCIGAR]);
-		++iCIGAR;
-	}
-
+	constexpr std::array<char, 16> seqNT16str{'=', 'A', 'C', 'M', 'G', 'R', 'S', 'V', 'T', 'W', 'Y', 'H', 'K', 'D', 'B', 'N'};
 	BAMrecordDeleter localDeleter;
 	std::unique_ptr<bam1_t, BAMrecordDeleter> modifiedBAM(bam_init1(), localDeleter);
 
 	// Casting from uint8_t*, should be safe
 	// Necessary to match the function signature
-	//auto *const seqPtr    = reinterpret_cast<char*>( bam_get_seq( bamRecord.get() ) );
-	auto *const seqPtr    = bam_get_seq( bamRecord.get() );
-	auto *const qualPtr   = reinterpret_cast<char*>( bam_get_qual( bamRecord.get() ) );
+	auto *const seqPtr  = bam_get_seq( oldBAMrecord.get() );
+	auto *const qualPtr = reinterpret_cast<char*>( bam_get_qual( oldBAMrecord.get() ) );
 
 	// Must unpack the sequence before presenting it to bam_set1
 	std::string unpackedSequence;
-	for (size_t iSeq = 0; iSeq < bamRecord->core.l_qseq; ++iSeq) {
+	for (size_t iSeq = 0; iSeq < oldBAMrecord->core.l_qseq; ++iSeq) {
 		unpackedSequence += seqNT16str.at( static_cast<char>( bam_seqi(seqPtr, iSeq) ) );
 	}
 	const int32_t success = bam_set1(
 		modifiedBAM.get(),
-		modRange.originalName.size(),
-		modRange.originalName.c_str(),
-		bamRecord->core.flag,
-		bamRecord->core.tid,
-		newRefPos,
-		bamRecord->core.qual,
+		newName.size(),
+		newName.c_str(),
+		oldBAMrecord->core.flag,
+		oldBAMrecord->core.tid,
+		newReferenceStart,
+		oldBAMrecord->core.qual,
 		newCIGAR.size(),
 		newCIGAR.data(),
-		bamRecord->core.mtid,
-		bamRecord->core.mpos,
-		bamRecord->core.isize,
-		bamRecord->core.l_qseq,
+		oldBAMrecord->core.mtid,
+		oldBAMrecord->core.mpos,
+		oldBAMrecord->core.isize,
+		oldBAMrecord->core.l_qseq,
 		//seqPtr,
 		unpackedSequence.c_str(),
 		qualPtr,
 		0 // no need for the aux field
 	);
 
-	assert( (success >= 0)
-		&& "ERROR: failed to set new BAM record");
+	assert( (success >= 0) // NOLINT(misc-static-assert,cert-dcl03-c)
+		&& "ERROR: failed to set new BAM record" );
 
 	return modifiedBAM;
 }
 
+std::unique_ptr<bam1_t, BAMrecordDeleter> isaSpace::unmatchCIGARregion(const ReadPortion &modRange, const std::unique_ptr<bam1_t, BAMrecordDeleter> &bamRecord) {
+	assert( (modRange.end >= modRange.start) // NOLINT(misc-static-assert,cert-dcl03-c)
+		&& "ERROR: end of the range must be no smaller than the start" );
+	assert( (bamRecord->core.n_cigar > 0) // NOLINT(misc-static-assert,cert-dcl03-c)
+		&& "ERROR: CIGAR string is empty" );
+
+	constexpr std::array<uint32_t, 10> readConsumption{1, 1, 0, 0, 1, 0, 0, 1, 1, 0};
+	constexpr std::array<uint32_t, 10> referenceConsumption{1, 0, 1, 1, 0, 0, 0, 1, 1, 0};
+
+	const auto fullInputCIGAR{getCIGARstateVector(bamRecord)};
+	// hard clips (allowed only at the CIGAR ends) consume neither the read nor the reference,
+	//   so they are set aside here and restored at the ends of the new CIGAR
+	const auto notHardClip = [](uint32_t cigarState){ return cigarState != BAM_CHARD_CLIP; };
+	const auto leadingHardClipEnd{std::find_if(fullInputCIGAR.cbegin(), fullInputCIGAR.cend(), notHardClip)};
+	const auto trailingHardClipBegin{std::find_if( fullInputCIGAR.crbegin(), std::make_reverse_iterator(leadingHardClipEnd), notHardClip ).base()};
+	const std::vector<uint32_t> leadingHardClip{getCIGARfromState(fullInputCIGAR.cbegin(), leadingHardClipEnd)};      // empty or one field
+	const std::vector<uint32_t> trailingHardClip{getCIGARfromState( trailingHardClipBegin, fullInputCIGAR.cend() )}; // empty or one field
+	const std::vector<uint32_t> unwrappedInputCIGAR(leadingHardClipEnd, trailingHardClipBegin);
+	const auto exportWithHardClips = [&](std::vector<uint32_t> newCIGAR, const hts_pos_t &newReferenceStart) {
+		newCIGAR.insert( newCIGAR.begin(), leadingHardClip.cbegin(), leadingHardClip.cend() );
+		newCIGAR.insert( newCIGAR.end(), trailingHardClip.cbegin(), trailingHardClip.cend() );
+		return exportModifiedBAMrecord(bamRecord, modRange.originalName, newReferenceStart, newCIGAR);
+	};
+
+	// nothing to unmatch in an empty range; the CIGAR is only re-built to remove any zero-length fields
+	if (modRange.start == modRange.end) {
+		return exportWithHardClips(getCIGARfromState( unwrappedInputCIGAR.cbegin(), unwrappedInputCIGAR.cend() ), bamRecord->core.pos);
+	}
+
+	if (modRange.start == 0) {
+		hts_pos_t newReadLeftPos = bamRecord->core.pos;
+		uint32_t readConsumptionCounter{0};
+		auto inputIt = unwrappedInputCIGAR.cbegin();
+		// deletions and reference skips immediately after the region are also consumed,
+		// so that the soft clip is not followed by them; they still advance the alignment start
+		while ( ( inputIt != unwrappedInputCIGAR.cend() )
+				&& ( (readConsumptionCounter < modRange.end) || (*inputIt == BAM_CDEL) || (*inputIt == BAM_CREF_SKIP) ) ) {
+			readConsumptionCounter += readConsumption.at( bam_cigar_op(*inputIt) );
+			newReadLeftPos         += referenceConsumption.at( bam_cigar_op(*inputIt) );
+			++inputIt;
+		}
+		std::vector<uint32_t> unwrappedOutputCIGAR(readConsumptionCounter, BAM_CSOFT_CLIP);
+		std::copy( inputIt, unwrappedInputCIGAR.cend(), std::back_inserter(unwrappedOutputCIGAR) );
+		return exportWithHardClips(getCIGARfromState( unwrappedOutputCIGAR.cbegin(), unwrappedOutputCIGAR.cend() ), newReadLeftPos);
+	}
+
+	uint32_t readConsumptionCount{0};
+	auto inputIt = unwrappedInputCIGAR.cbegin();
+	std::vector<uint32_t> unwrappedOutputCIGAR;
+	while ( (readConsumptionCount < modRange.start) && ( inputIt != unwrappedInputCIGAR.cend() ) ) {
+		readConsumptionCount += readConsumption.at( bam_cigar_op(*inputIt) );
+		unwrappedOutputCIGAR.push_back(*inputIt);
+		++inputIt;
+	}
+
+	uint32_t insToReadCount{0};
+	uint32_t refSkipCount{0};
+	const uint32_t initReadConsumptionCount = readConsumptionCount;
+	// deletions and reference skips immediately after the region are also absorbed into it
+	while ( ( inputIt != unwrappedInputCIGAR.cend() )
+			&& ( (readConsumptionCount < modRange.end) || (*inputIt == BAM_CDEL) || (*inputIt == BAM_CREF_SKIP) ) ) {
+		readConsumptionCount += readConsumption.at( bam_cigar_op(*inputIt) );
+		insToReadCount       += static_cast<uint32_t>(bam_cigar_op(*inputIt) == BAM_CINS);
+		// operations that consume the reference but not the read (D and N)
+		refSkipCount         += referenceConsumption.at( bam_cigar_op(*inputIt) ) * ( 1 - readConsumption.at( bam_cigar_op(*inputIt) ) );
+		++inputIt;
+	}
+
+	// this should imply modRange.end == readLength (strictly >=, but for real data modRange.end should never be more than one past the end of the read)
+	// must deal with this separately because edge mismatches (and them only) are soft clips
+	if ( inputIt == unwrappedInputCIGAR.cend() ) {
+		const size_t currentOutLen = unwrappedOutputCIGAR.size();
+		unwrappedOutputCIGAR.resize(currentOutLen + readConsumptionCount - initReadConsumptionCount, BAM_CSOFT_CLIP);
+		return exportWithHardClips(getCIGARfromState( unwrappedOutputCIGAR.cbegin(), unwrappedOutputCIGAR.cend() ), bamRecord->core.pos);
+	}
+
+	const uint32_t mismatchCount = readConsumptionCount - (initReadConsumptionCount + insToReadCount);
+	size_t currentOutLen = unwrappedOutputCIGAR.size();
+	unwrappedOutputCIGAR.resize(currentOutLen + insToReadCount, BAM_CINS);
+	currentOutLen = unwrappedOutputCIGAR.size();
+	unwrappedOutputCIGAR.resize(currentOutLen + mismatchCount, BAM_CDIFF);
+	// deletions and reference skips are kept as a single reference skip after the mismatches,
+	// so that the alignment after the region stays at the same reference positions
+	currentOutLen = unwrappedOutputCIGAR.size();
+	unwrappedOutputCIGAR.resize(currentOutLen + refSkipCount, BAM_CREF_SKIP);
+	std::copy( inputIt, unwrappedInputCIGAR.cend(), std::back_inserter(unwrappedOutputCIGAR) );
+	return exportWithHardClips(getCIGARfromState( unwrappedOutputCIGAR.cbegin(), unwrappedOutputCIGAR.cend() ), bamRecord->core.pos);
+}
+
 void isaSpace::addRemappedSecondaryAlignment(
 		const std::unique_ptr<sam_hdr_t, BAMheaderDeleter> &newRecordHeader, const std::unique_ptr<bam1_t, BAMrecordDeleter> &newRecord, const ReadPortion &remapInfo,
-		const std::unique_ptr<sam_hdr_t, BAMheaderDeleter> &originalHeader, const float &remapIdentityCutoff, std::vector< std::unique_ptr<bam1_t, BAMrecordDeleter> > &readMapVector) {
+		const std::unique_ptr<sam_hdr_t, BAMheaderDeleter> &originalHeader, const float &remapAlignedFractionCutoff, std::vector< std::unique_ptr<bam1_t, BAMrecordDeleter> > &readMapVector) {
 	BAMrecordDeleter newSecondaryDeleter;
 	std::unique_ptr<bam1_t, BAMrecordDeleter> secondaryFromNew(bam_init1(), newSecondaryDeleter);
 
@@ -523,29 +605,50 @@ void isaSpace::addRemappedSecondaryAlignment(
 	if (originalTID < 0) {
 		return;
 	}
+	// the read portion must be non-empty and start inside the original read; a portion that extends past the read end
+	//   is truncated at the read end (the exported portion sequence is truncated the same way)
+	// the remap must cover exactly the (truncated) portion, otherwise the secondary CIGAR would imply a different read length than the primary
+	// this also rejects remaps that consume no read bases, which would make the aligned fraction below 0/0 (NaN passes the cutoff)
+	const auto originalReadLength{static_cast<size_t>( std::max(readMapVector.front()->core.l_qseq, 0) )};
+	if ( (remapInfo.start >= remapInfo.end) || (remapInfo.start >= originalReadLength) ) {
+		return;
+	}
+	ReadPortion readRange{remapInfo};
+	readRange.end = std::min(readRange.end, originalReadLength);
+	const hts_pos_t remapQueryLength{bam_cigar2qlen( static_cast<int32_t>(newRecord->core.n_cigar), bam_get_cigar( newRecord.get() ) )};
+	if ( remapQueryLength != static_cast<hts_pos_t>(readRange.end - readRange.start) ) {
+		return;
+	}
 
 	constexpr std::array<float, 10> sequenceMatch{
 		1.0, 0.0, 0.0, 0.0, 0.0,
-		0.0, 0.0, 1.0, 0.0, 0.0
+		0.0, 0.0, 1.0, 0.0, 0.0,
 	};
 	constexpr std::array<float, 10> readConsumption{
 		1.0, 1.0, 0.0, 0.0, 1.0,
-		0.0, 0.0, 1.0, 1.0, 0.0
+		0.0, 0.0, 1.0, 1.0, 0.0,
 	};
 	// Add soft clips to the CIGAR string of the remapped portion if necessary
-	auto softClip = static_cast<uint32_t>(remapInfo.start);
+	// readRange start and end are positions along the primary alignment CIGAR, which runs along the reverse complement of the read
+	//   if the primary is on the reverse strand; the remapped portion was saved in the original read orientation,
+	//   so the remap CIGAR runs along the reverse complement only if the remap is on the reverse strand
+	// the leading and trailing soft clips therefore swap places when the primary and the remap are on different strands
+	const size_t clipAfterPortion{originalReadLength - readRange.end};
+	const bool strandsDiffer{bam_is_rev( readMapVector.front().get() ) != bam_is_rev( newRecord.get() )};
+	const auto leadingClip{static_cast<uint32_t>(strandsDiffer ? clipAfterPortion : readRange.start)};
+	const auto trailingClip{static_cast<uint32_t>(strandsDiffer ? readRange.start : clipAfterPortion)};
 	std::vector<uint32_t> remapCIGAR(
-		static_cast<uint32_t>(remapInfo.start > 0),
-		bam_cigar_gen(softClip, BAM_CSOFT_CLIP)
+		static_cast<size_t>(leadingClip > 0),
+		bam_cigar_gen(leadingClip, BAM_CSOFT_CLIP)
 	);
-	// only the remapped portion of the read counts towards the identity fraction calculation
+	// only the remapped portion of the read counts towards the aligned fraction calculation
 	float matchCount{0.0};
 	float readLength{0.0};
 	// we made sure there is at least one CIGAR field above
 	// must test if the first CIGAR is a soft clip because we can only have one
 	const uint32_t firstCIGAR{*bam_get_cigar( newRecord.get() )};
 	if ( (bam_cigar_op(firstCIGAR) == BAM_CSOFT_CLIP) && !remapCIGAR.empty() ) {
-		const uint32_t summedFirstSoftClips{bam_cigar_oplen(remapCIGAR.back() + bam_cigar_oplen(firstCIGAR))};
+		const uint32_t summedFirstSoftClips{bam_cigar_oplen( remapCIGAR.back() ) + bam_cigar_oplen(firstCIGAR)};
 		remapCIGAR.back() = bam_cigar_gen(summedFirstSoftClips, BAM_CSOFT_CLIP);
 		const auto cigarOpLength{static_cast<float>( bam_cigar_oplen(firstCIGAR) )};
 		// match count is 0 for a soft clip
@@ -562,19 +665,19 @@ void isaSpace::addRemappedSecondaryAlignment(
 		matchCount += cigarOpLength * sequenceMatch.at( bam_cigar_op( remapCIGAR.back() ) );
 		readLength += cigarOpLength * readConsumption.at( bam_cigar_op( remapCIGAR.back() ) );
 	}
-	if (matchCount/readLength < remapIdentityCutoff) {
+	if (matchCount/readLength < remapAlignedFractionCutoff) {
 		return;
 	}
-	if (remapInfo.end <= readMapVector.front()->core.l_qseq) {
-		softClip = static_cast<uint32_t>(readMapVector.front()->core.l_qseq - remapInfo.end);
+	// a remapped portion that reaches the read end needs no trailing soft clip (it would be 0S)
+	if (trailingClip > 0) {
 		if (bam_cigar_op( remapCIGAR.back() ) == BAM_CSOFT_CLIP) {
-			softClip         += bam_cigar_oplen( remapCIGAR.back() );
-			remapCIGAR.back() = bam_cigar_gen(softClip, BAM_CSOFT_CLIP);
+			const uint32_t summedLastSoftClips{bam_cigar_oplen( remapCIGAR.back() ) + trailingClip};
+			remapCIGAR.back() = bam_cigar_gen(summedLastSoftClips, BAM_CSOFT_CLIP);
 		} else {
-			remapCIGAR.push_back( bam_cigar_gen(softClip, BAM_CSOFT_CLIP) );
+			remapCIGAR.push_back( bam_cigar_gen(trailingClip, BAM_CSOFT_CLIP) );
 		}
 	}
-	assert(
+	assert( // NOLINT(misc-static-assert,cert-dcl03-c)
 		bam_cigar2qlen( static_cast<int32_t>( remapCIGAR.size() ), remapCIGAR.data() ) == 
 			bam_cigar2qlen(
 				static_cast<int32_t>(readMapVector.front()->core.n_cigar), bam_get_cigar( readMapVector.front().get() )
@@ -596,7 +699,7 @@ void isaSpace::addRemappedSecondaryAlignment(
 
 	if (success >= 0) {
 		readMapVector.emplace_back( std::move(secondaryFromNew) );
-		readMapVector.front() = modifyCIGAR( remapInfo, readMapVector.front() );
+		readMapVector.front() = unmatchCIGARregion( readRange, readMapVector.front() );
 	}
 }
 
@@ -607,40 +710,35 @@ std::unique_ptr<BGZF, BGZFhandleDeleter> isaSpace::openBGZFtoAppend(const std::s
 		return nullptr;
 	}
 
-	constexpr char openMode{'a'};
+	// must be a NUL-terminated string: htslib scans the mode until the terminator
+	constexpr const char *openMode{"a"};
 	BGZFhandleDeleter handleDeleter;
 	std::unique_ptr<BGZF, BGZFhandleDeleter> outputBAMfile(
-		bgzf_open(bamFileName.c_str(), &openMode),
+		bgzf_open(bamFileName.c_str(), openMode),
 		handleDeleter
 	);
 	if (outputBAMfile == nullptr) {
-		throw std::string("ERROR: failed to open the BAM file ")
+		throw std::runtime_error( std::string("ERROR: failed to open the BAM file ")
 			+ bamFileName + " for writing in "
 			+ std::string( static_cast<const char*>(__PRETTY_FUNCTION__) )
-			+ std::string( strerror(errno) ); // NOLINT
+			+ std::string( strerror(errno) ) ); // NOLINT
 	}
 
 	return outputBAMfile;
 }
 
-std::vector<std::string> isaSpace::appendWithRetries(
+std::vector<std::string> isaSpace::appendBAMrecords(
 		const std::unique_ptr<BGZF, BGZFhandleDeleter> &outputBAMfile,
 		const std::vector< std::pair<std::string, hts_pos_t> > &readNamesWithPositions,
-		const std::unordered_map< std::string, std::vector< std::unique_ptr<bam1_t, BAMrecordDeleter> > > &bamRecords,
-		const uint32_t &nRetries) {
+		const std::unordered_map< std::string, std::vector< std::unique_ptr<bam1_t, BAMrecordDeleter> > > &bamRecords) {
 
 	std::vector<std::string> failedReads;
 	for (const auto &eachReadName : readNamesWithPositions) {
 		std::for_each(
 			bamRecords.at(eachReadName.first).cbegin(),
 			bamRecords.at(eachReadName.first).cend(),
-			[&failedReads, &outputBAMfile, &eachReadName, &nRetries](const auto &eachAlignment) {
-				uint32_t localRetry{0};
-				int32_t writeSuccess{-1};
-				while ( (localRetry < nRetries) && (writeSuccess < 0) ) {
-					writeSuccess = bam_write1( outputBAMfile.get(), eachAlignment.get() );
-					++localRetry;
-				}
+			[&failedReads, &outputBAMfile, &eachReadName](const auto &eachAlignment) {
+				const int32_t writeSuccess{bam_write1( outputBAMfile.get(), eachAlignment.get() )};
 				if (writeSuccess < 0) {
 					failedReads.push_back(eachReadName.first);
 				}
@@ -652,15 +750,17 @@ std::vector<std::string> isaSpace::appendWithRetries(
 
 std::vector< std::pair<bamGFFvector::const_iterator, bamGFFvector::const_iterator> > 
 											isaSpace::makeThreadRanges(const bamGFFvector &targetVector, const size_t &threadCount) {
+	// zero threads would divide by zero; process everything in one chunk instead
+	const size_t actualThreadCount{std::max(threadCount, size_t{1})};
 	std::vector<bamGFFvector::difference_type> chunkSizes(
-		threadCount,
-		static_cast<bamGFFvector::difference_type>(targetVector.size() / threadCount)
+		actualThreadCount,
+		static_cast<bamGFFvector::difference_type>(targetVector.size() / actualThreadCount)
 	);
 	// spread the left over elements among chunks
 	std::for_each(
 		chunkSizes.begin(),
 		chunkSizes.begin() +
-			static_cast<bamGFFvector::difference_type >(targetVector.size() % threadCount),
+			static_cast<bamGFFvector::difference_type >(targetVector.size() % actualThreadCount),
 		[](bamGFFvector::difference_type &currSize) {return ++currSize;}
 	);
 	std::vector<
@@ -733,7 +833,7 @@ void isaSpace::extractCLinfo(
 	const std::unordered_map<std::string, std::string> defaultStringValues{ {"out-fastq", "NULL"}, {"unsorted-output", "unset"} };
 
 	if ( parsedCLI.empty() ) {
-		throw std::string("No command line flags specified;");
+		throw std::invalid_argument( std::string("No command line flags specified;") );
 	}
 	for (const auto &eachFlag : optionalIntVariables) {
 		try {
@@ -753,7 +853,7 @@ void isaSpace::extractCLinfo(
 		try {
 			stringVariables[eachFlag] = parsedCLI.at(eachFlag);
 		} catch(const std::exception &problem) {
-			throw std::string("ERROR: ") + eachFlag + std::string(" specification is required");
+			throw std::invalid_argument( std::string("ERROR: ") + eachFlag + std::string(" specification is required") );
 		}
 	}
 	for (const auto &eachFlag : optionalStringVariables) {

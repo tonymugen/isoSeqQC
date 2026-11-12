@@ -40,6 +40,8 @@
 #include <set>
 #include <unordered_set>
 #include <array>
+#include <charconv>
+#include <stdexcept>
 #include <string>
 #include <fstream>
 #include <future>
@@ -55,14 +57,27 @@
 
 using namespace isaSpace;
 
+namespace {
+	// Parse a GFF position field; returns -1 unless the whole field is an integer
+	// (std::from_chars, unlike std::stol, rejects leading white space, a leading '+', and trailing characters)
+	hts_pos_t parseGFFposition(const std::string &positionField) {
+		hts_pos_t position{-1};
+		const char *const fieldEnd = std::next( positionField.data(), static_cast<std::ptrdiff_t>( positionField.size() ) );
+		const auto parseResult = std::from_chars(positionField.data(), fieldEnd, position);
+		if ( (parseResult.ec != std::errc{}) || (parseResult.ptr != fieldEnd) ) {
+			return -1;
+		}
+		return position;
+	}
+}
+
 // BAMsafeReader methods
-constexpr uint16_t BAMsafeReader::nRetries_{10};
 BAMsafeReader::BAMsafeReader(const std::string &bamFileName) : fileName_{bamFileName} {
 	auto bamFileStatus{std::filesystem::status(bamFileName)};
 	if ( !std::filesystem::exists(bamFileStatus) ) {
-		throw std::string("ERROR: BAM file ")
+		throw std::runtime_error( std::string("ERROR: BAM file ")
 			+ bamFileName + std::string(" does not exist in ")
-			+ std::string( static_cast<const char*>(__PRETTY_FUNCTION__) );
+			+ std::string( static_cast<const char*>(__PRETTY_FUNCTION__) ) );
 	}
 	initialPermissions_ = bamFileStatus.permissions();
 	std::filesystem::permissions(
@@ -71,21 +86,17 @@ BAMsafeReader::BAMsafeReader(const std::string &bamFileName) : fileName_{bamFile
 		std::filesystem::perm_options::remove
 	);
 
-	constexpr char openMode{'r'};
-	// HTSLIB occasionally fails to open a file for no apparent reason, retrying a few times seems to help
-	uint16_t iRetry{0};
-	while ( (fileHandle_ == nullptr) && (iRetry < nRetries_) ) {
-		fileHandle_ = bgzf_open(bamFileName.c_str(), &openMode);
-		++iRetry;
-	}
+	// must be a NUL-terminated string: htslib scans the mode until the terminator
+	constexpr const char *openMode{"r"};
+	fileHandle_ = bgzf_open(bamFileName.c_str(), openMode);
 	if (fileHandle_ == nullptr) {
 		if ( std::filesystem::exists(fileName_) ) {
 			std::filesystem::permissions(fileName_, initialPermissions_);
 		}
-		throw std::string("ERROR: failed to open the BAM file ")
+		throw std::runtime_error( std::string("ERROR: failed to open the BAM file ")
 			+ bamFileName + std::string(" for reading in ")
 			+ std::string( static_cast<const char*>(__PRETTY_FUNCTION__) )
-			+ std::string( strerror(errno) ); // NOLINT
+			+ std::string( strerror(errno) ) ); // NOLINT
 	}
 	const int32_t eofTest = bgzf_check_EOF(fileHandle_);
 	if (eofTest != 1) {
@@ -93,44 +104,42 @@ BAMsafeReader::BAMsafeReader(const std::string &bamFileName) : fileName_{bamFile
 		if ( std::filesystem::exists(fileName_) ) {
 			std::filesystem::permissions(fileName_, initialPermissions_);
 		}
-		throw std::string("ERROR: no EOF marker in the BAM file ")
+		throw std::runtime_error( std::string("ERROR: no EOF marker in the BAM file ")
 			+ bamFileName + std::string(" in ")
-			+ std::string( static_cast<const char*>(__PRETTY_FUNCTION__) );
+			+ std::string( static_cast<const char*>(__PRETTY_FUNCTION__) ) );
 	}
 
 	// must read the header first to get to the alignments
 	BAMheaderDeleter headDeleter;
-	iRetry = 0;
-	while ( (headerUPointer_ == nullptr) && (iRetry < nRetries_) ) {
-		headerUPointer_ = std::unique_ptr<sam_hdr_t, BAMheaderDeleter>(
-			bam_hdr_read(fileHandle_),
-			headDeleter
-		);
-		++iRetry;
-	}
+	headerUPointer_ = std::unique_ptr<sam_hdr_t, BAMheaderDeleter>(
+		bam_hdr_read(fileHandle_),
+		headDeleter
+	);
 	if (headerUPointer_ == nullptr) {
 		bgzf_close(fileHandle_);
 		if ( std::filesystem::exists(fileName_) ) {
 			std::filesystem::permissions(fileName_, initialPermissions_);
 		}
-		throw std::string("ERROR: failed to read the header from the BAM file ")
+		throw std::runtime_error( std::string("ERROR: failed to read the header from the BAM file ")
 			+ bamFileName + std::string(" in ")
 			+ std::string( static_cast<const char*>(__PRETTY_FUNCTION__) )
-			+ std::string( strerror(errno) ); // NOLINT
+			+ std::string( strerror(errno) ) ); // NOLINT
 	}
 	if (sam_hdr_nref( headerUPointer_.get() ) < 0) {
 		bgzf_close(fileHandle_);
 		if ( std::filesystem::exists(fileName_) ) {
 			std::filesystem::permissions(fileName_, initialPermissions_);
 		}
-		throw std::string("ERROR: invalid number of references/chromosomes in the ") 
+		throw std::runtime_error( std::string("ERROR: invalid number of references/chromosomes in the ") 
 			+ bamFileName + std::string(" BAM file in ")
-            + std::string( static_cast<const char*>(__PRETTY_FUNCTION__) );
+            + std::string( static_cast<const char*>(__PRETTY_FUNCTION__) ) );
 	}
 }
 
 BAMsafeReader& BAMsafeReader::operator=(BAMsafeReader &&toMove) noexcept {
     if (this != &toMove) {
+		// close the file this object may already be reading before taking over the other one
+		releaseFile_();
         fileHandle_         = toMove.fileHandle_;
         fileName_           = std::move(toMove.fileName_);
 		headerUPointer_     = std::move(toMove.headerUPointer_);
@@ -138,17 +147,29 @@ BAMsafeReader& BAMsafeReader::operator=(BAMsafeReader &&toMove) noexcept {
 
         toMove.fileHandle_         = nullptr;
         toMove.initialPermissions_ = std::filesystem::perms::none;
+		// a moved-from string is not guaranteed to be empty; the moved-from object must not touch the file
+		toMove.fileName_.clear();
     }
     return *this;
 }
 
 BAMsafeReader::~BAMsafeReader() {
-	if ( std::filesystem::exists(fileName_) ) {
-		std::filesystem::permissions(fileName_, initialPermissions_);
+	releaseFile_();
+}
+
+void BAMsafeReader::releaseFile_() noexcept {
+	// error_code overloads: this runs in noexcept functions, so filesystem errors must not throw
+	std::error_code fsError;
+	if ( !fileName_.empty() && std::filesystem::exists(fileName_, fsError) ) {
+		std::filesystem::permissions(fileName_, initialPermissions_, fsError);
 	}
-    if (fileHandle_ != nullptr) {
-        bgzf_close(fileHandle_);
-    }
+	if (fileHandle_ != nullptr) {
+		bgzf_close(fileHandle_);
+		fileHandle_ = nullptr;
+	}
+	headerUPointer_.reset();
+	fileName_.clear();
+	initialPermissions_ = std::filesystem::perms::none;
 }
 
 std::unique_ptr<sam_hdr_t, BAMheaderDeleter> BAMsafeReader::getHeaderCopy() const {
@@ -194,9 +215,13 @@ ExonGroup::ExonGroup(std::string geneName, const char strand, const std::vector<
 		exonLinesFomGFF.cend(),
 		[&uniqueExons](const std::string &eachGFFline) {
 			std::array<std::string, nGFFfields> gffFields{parseGFFline(eachGFFline)};
-			if (gffFields.at(0) != "FAIL") {
-				const auto exonStart = static_cast<hts_pos_t>( stol( gffFields.at(spanStart_) ) );
-				const auto exonEnd   = static_cast<hts_pos_t>( stol( gffFields.at(spanEnd_) ) );
+			if (gffFields.at(0) == "FAIL") {
+				return;
+			}
+			const hts_pos_t exonStart{parseGFFposition( gffFields.at(spanStart_) )};
+			const hts_pos_t exonEnd{parseGFFposition( gffFields.at(spanEnd_) )};
+			// skip exons with non-numeric, non-positive, or inverted coordinates (GFF positions are 1-based and start <= end)
+			if ( (exonStart > 0) && (exonStart <= exonEnd) ) {
 				uniqueExons.insert({exonStart, exonEnd});
 			}
 		}
@@ -297,6 +322,9 @@ uint32_t ExonGroup::lastOverlappingExon(const hts_pos_t &position) const noexcep
 
 std::pair<hts_pos_t, hts_pos_t> ExonGroup::getFirstIntronSpan() const {
 	std::pair<hts_pos_t, hts_pos_t> intronSpan{-1, -1};
+	if ( exonRanges_.empty() ) {
+		return intronSpan;
+	}
 	if (isNegativeStrand_) {
 		const hts_pos_t endOfFirstExon = exonRanges_.back().first;
 		const auto trueSecondExonIt = std::lower_bound(
@@ -362,14 +390,14 @@ std::vector<float> ExonGroup::getExonCoverageQuality(const BAMrecord &alignment)
 				std::min(
 					static_cast<std::vector<float>::difference_type>( realExonStart - alignment.getMapStart() ),
 					static_cast<std::vector<float>::difference_type>( referenceMatchStatus.size() )
-				)
+				),
 			};
 			const auto rmsBeginIt = referenceMatchStatus.cbegin() + rmsStartPosition;
 			const auto rmsSpan{
 				std::min(
 					static_cast<std::vector<float>::difference_type>(realExonLength),
 					std::distance( rmsBeginIt, referenceMatchStatus.cend() )
-				)
+				),
 			};
 			const float matchCount = std::accumulate(rmsBeginIt, rmsBeginIt + rmsSpan, 0.0F);
 			qualityScores.push_back( matchCount / static_cast<float>(currExonSpan.second - currExonSpan.first + 1) );
@@ -412,14 +440,14 @@ std::vector<float> ExonGroup::getBestExonCoverageQuality(const BAMrecord &alignm
 				std::min(
 					static_cast<std::vector<float>::difference_type>(realExonStart - referenceMatchStatus.mapStart),
 					static_cast<std::vector<float>::difference_type>( referenceMatchStatus.matchStatus.size() )
-				)
+				),
 			};
 			const auto rmsBeginIt  = referenceMatchStatus.matchStatus.cbegin() + rmsStartPosition;
 			const auto rmsSpan{
 				std::min(
 					static_cast<std::vector<float>::difference_type>(realExonLength),
 					std::distance( rmsBeginIt, referenceMatchStatus.matchStatus.cend() )
-				)
+				),
 			};
 			const float matchCount = std::accumulate(rmsBeginIt, rmsBeginIt + rmsSpan, 0.0F);
 			qualityScores.push_back( matchCount / static_cast<float>(currExonSpan.second - currExonSpan.first + 1) );
@@ -457,27 +485,27 @@ constexpr uint16_t BAMrecord::qualityShift_{8};
 constexpr uint16_t BAMrecord::suppSecondaryAlgn_{BAM_FSECONDARY | BAM_FSUPPLEMENTARY};
 constexpr std::array<hts_pos_t, 10> BAMrecord::queryConsumption_{
 	1, 1, 0, 0, 1,
-	0, 0, 1, 1, 0
+	0, 0, 1, 1, 0,
 };
 constexpr std::array<hts_pos_t, 10> BAMrecord::referenceConsumption_{
 	1, 0, 1, 1, 0,
-	0, 0, 1, 1, 0
+	0, 0, 1, 1, 0,
 };
 constexpr std::array<float, 10> BAMrecord::sequenceMatch_{
 	1.0, 0.0, 0.0, 0.0, 0.0,
-	0.0, 0.0, 1.0, 0.0, 0.0
+	0.0, 0.0, 1.0, 0.0, 0.0,
 };
 constexpr std::array<char, 16> BAMrecord::seqNT16str_{
 	'=', 'A', 'C', 'M',
 	'G', 'R', 'S', 'V',
 	'T', 'W', 'Y', 'H',
-	'K', 'D', 'B', 'N'
+	'K', 'D', 'B', 'N',
 };
 constexpr std::array<char, 16> BAMrecord::complSeqNT16str_{
 	'=', 'T', 'G', 'K',
 	'C', 'Y', 'S', 'B',
 	'A', 'W', 'R', 'D',
-	'M', 'H', 'V', 'N'
+	'M', 'H', 'V', 'N',
 };
 
 BAMrecord::BAMrecord(const bam1_t *alignmentRecord, const sam_hdr_t *samHeader) :
@@ -485,8 +513,8 @@ BAMrecord::BAMrecord(const bam1_t *alignmentRecord, const sam_hdr_t *samHeader) 
 			isMapped_{ (alignmentRecord->core.flag & BAM_FUNMAP) == 0 } {
 
 	if ( (alignmentRecord->core.flag & suppSecondaryAlgn_) != 0 ) {
-		throw std::string("ERROR: source BAM alignment record is not primary in ")
-			+ std::string( static_cast<const char*>(__PRETTY_FUNCTION__) );
+		throw std::runtime_error( std::string("ERROR: source BAM alignment record is not primary in ")
+			+ std::string( static_cast<const char*>(__PRETTY_FUNCTION__) ) );
 	}
 
 	const auto *const refNamePtr = sam_hdr_tid2name(samHeader, alignmentRecord->core.tid); 
@@ -509,8 +537,8 @@ BAMrecord::BAMrecord(const bam1_t *alignmentRecord, const sam_hdr_t *samHeader) 
 
 void BAMrecord::addSecondaryAlignment(const bam1_t *alignmentRecord, const sam_hdr_t *samHeader, const hts_pos_t localWindow) {
 	if ( (alignmentRecord->core.flag & suppSecondaryAlgn_) == 0 ) {
-		throw std::string("ERROR: source BAM alignment record is not secondary in ")
-			+ std::string( static_cast<const char*>(__PRETTY_FUNCTION__) );
+		throw std::runtime_error( std::string("ERROR: source BAM alignment record is not secondary in ")
+			+ std::string( static_cast<const char*>(__PRETTY_FUNCTION__) ) );
 	}
 	const auto currentReadName = std::string{bam_get_qname(alignmentRecord)};
 	if (currentReadName != readName_) {
@@ -675,7 +703,7 @@ std::vector<MappedReadInterval> BAMrecord::getPoorlyMappedRegions(const Binomial
 	std::vector<MappedReadInterval> result;
 	const auto readMatchStatus{this->getReadCentricMatchStatus()};
 	if ( (windowParameters.windowSize < 1) ||
-			( readMatchStatus.empty() ) ||
+			readMatchStatus.empty() ||
 			(readMatchStatus.size() < 2 * windowParameters.windowSize) ) {
 		return result;
 	}
@@ -727,7 +755,7 @@ std::vector<MappedReadInterval> BAMrecord::getPoorlyMappedRegions(const Binomial
 	while ( minDistance < windowDeltaBICdiffs.size() ) {
 		if (minDistance == currentPeakDistance) {
 			currentInterval.readEnd      = minDistance + actualBICwindowSize - 1;                         // subtracting 1 to not get past the end
-			currentInterval.referenceEnd = readMatchStatus[minDistance + actualBICwindowSize - 1].second;
+			currentInterval.referenceEnd = readMatchStatus.at(minDistance + actualBICwindowSize - 1).second;
 			result.push_back(currentInterval);
 			std::advance(peaksIt, 1);
 			currentPeakDistance       = std::distance(windowDeltaBICdiffs.cbegin(), *peaksIt);
@@ -736,7 +764,7 @@ std::vector<MappedReadInterval> BAMrecord::getPoorlyMappedRegions(const Binomial
 			continue;
 		}
 		currentInterval.readStart      = minDistance + actualBICwindowSize - 1;
-		currentInterval.referenceStart = readMatchStatus[minDistance + actualBICwindowSize - 1].second;
+		currentInterval.referenceStart = readMatchStatus.at(minDistance + actualBICwindowSize - 1).second;
 		std::advance(valleysIt, 1);
 		currentValleyDistance = std::distance(windowDeltaBICdiffs.cbegin(), *valleysIt);
 		minDistance           = std::min(currentPeakDistance, currentValleyDistance);
@@ -756,8 +784,10 @@ std::vector<MappedReadInterval> BAMrecord::getPoorlyMappedRegions(const Binomial
 std::string BAMrecord::getSequenceAndQuality(const MappedReadInterval &segmentBoundaries) const {
 	constexpr uint16_t asciiAdd{33}; // add this to the quality value to get the ASCII representation
 	const auto readEnd{static_cast<hts_pos_t>( sequenceAndQuality_.size() )};
-	const hts_pos_t begin = std::min(segmentBoundaries.readStart, readEnd);
-	const hts_pos_t end   = std::min(segmentBoundaries.readEnd, readEnd );
+	// keep both boundaries inside the read and the start no later than the end,
+	//   so that negative, inverted (e.g., default -1), or out-of-range intervals give an empty segment
+	const hts_pos_t end   = std::clamp(segmentBoundaries.readEnd, hts_pos_t{0}, readEnd);
+	const hts_pos_t begin = std::clamp(segmentBoundaries.readStart, hts_pos_t{0}, end);
 	std::string sequence;
 	std::string quality;
 	if (isRev_) {
@@ -793,17 +823,17 @@ constexpr uint16_t BAMtoGenome::suppSecondaryAlgn_{BAM_FSECONDARY | BAM_FSUPPLEM
 BAMtoGenome::BAMtoGenome(const BamAndGffFiles &bamGFFfilePairNames) {
 	const auto gffFileStatus{std::filesystem::status(bamGFFfilePairNames.gffFileName)};
 	if ( !std::filesystem::exists(gffFileStatus) ) {
-		throw std::string("ERROR: GFF file ")
+		throw std::runtime_error( std::string("ERROR: GFF file ")
 			+ bamGFFfilePairNames.gffFileName + std::string(" does not exist in ")
-			+ std::string( static_cast<const char*>(__PRETTY_FUNCTION__) );
+			+ std::string( static_cast<const char*>(__PRETTY_FUNCTION__) ) );
 	}
 
 	const auto gffExonGroups{parseGFF(bamGFFfilePairNames.gffFileName)};
 
 	if ( gffExonGroups.empty() ) {
-		throw std::string("ERROR: no mRNAs with exons found in the ")
+		throw std::runtime_error( std::string("ERROR: no mRNAs with exons found in the ")
 			+ bamGFFfilePairNames.gffFileName + std::string(" GFF file in ")
-			+ std::string( static_cast<const char*>(__PRETTY_FUNCTION__) );
+			+ std::string( static_cast<const char*>(__PRETTY_FUNCTION__) ) );
 	}
 
 	BAMsafeReader bamFile(bamGFFfilePairNames.bamFileName);
@@ -1087,7 +1117,7 @@ size_t BAMfile::getPrimaryAlignmentCount() const noexcept {
 	return paCount;
 }
 
-void BAMfile::addRemaps(const std::string &remapBAMfileName, const float &remapIdentityCutoff) {
+void BAMfile::addRemaps(const std::string &remapBAMfileName, const float &remapAlignedFractionCutoff) {
 	BAMsafeReader remapBAMfile(remapBAMfileName);
 	const auto remapHeader{remapBAMfile.getHeaderCopy()};
 
@@ -1109,7 +1139,7 @@ void BAMfile::addRemaps(const std::string &remapBAMfileName, const float &remapI
 				for (auto &eachReference : bamRecords_) {
 					const auto primaryRecordIt = eachReference.second.find(realignedInfo.originalName);
 					if ( primaryRecordIt != eachReference.second.end() ) {
-						addRemappedSecondaryAlignment(remapHeader, remapBAMrecord.first, realignedInfo, bamFileHeader_, remapIdentityCutoff, primaryRecordIt->second);
+						addRemappedSecondaryAlignment(remapHeader, remapBAMrecord.first, realignedInfo, bamFileHeader_, remapAlignedFractionCutoff, primaryRecordIt->second);
 						break;
 					}
 				}
@@ -1120,39 +1150,27 @@ void BAMfile::addRemaps(const std::string &remapBAMfileName, const float &remapI
 }
 
 std::vector<std::string> BAMfile::saveRemappedBAM(const std::string &outputBAMfileName) const {
-	std::unique_ptr<BGZF, BGZFhandleDeleter> outputBAMfile;
-
-	try {
-		outputBAMfile = openBGZFtoAppend(outputBAMfileName);
-		if (outputBAMfile == nullptr) {
-		throw std::string("ERROR: failed to open the BAM file ")
+	const std::unique_ptr<BGZF, BGZFhandleDeleter> outputBAMfile{openBGZFtoAppend(outputBAMfileName)};
+	if (outputBAMfile == nullptr) {
+		throw std::runtime_error( std::string("ERROR: failed to open the BAM file ")
 			+ outputBAMfileName + " for appending in "
-			+ std::string( static_cast<const char*>(__PRETTY_FUNCTION__) );
-		}
-	} catch (std::string &problem) {
-		throw std::move(problem);	
+			+ std::string( static_cast<const char*>(__PRETTY_FUNCTION__) ) );
 	}
 
-	constexpr uint32_t nRetries{10};
-	uint16_t iRetry{0};
-	int32_t headerWriteResult{-1};
-	while ( (headerWriteResult < 0) && (iRetry < nRetries) ) {
-		headerWriteResult = bam_hdr_write( outputBAMfile.get(), bamFileHeader_.get() );
-		++iRetry;
-	}
+	const int32_t headerWriteResult{bam_hdr_write( outputBAMfile.get(), bamFileHeader_.get() )};
     if (headerWriteResult < 0) {
-        throw std::string("ERROR: failed to write the header for the output BAM file ")
+        throw std::runtime_error( std::string("ERROR: failed to write the header for the output BAM file ")
 			+ outputBAMfileName + " in "
             + std::string( static_cast<const char*>(__PRETTY_FUNCTION__) )
-			+ std::string( strerror(errno) ); // NOLINT
+			+ std::string( strerror(errno) ) ); // NOLINT
     }
 
 	std::vector<std::string> failedReads;
 	const int32_t nRef{sam_hdr_nref( bamFileHeader_.get() )};
-	int32_t iRef{0};
 	// save references/chromosomes in the same order as the original BAM file
-	while (iRef < nRef) {
-		const auto *const refNamePtr = sam_hdr_tid2name(bamFileHeader_.get(), iRef); 
+	// a for loop so that skipping a reference with no name still advances to the next one
+	for (int32_t iRef = 0; iRef < nRef; ++iRef) {
+		const auto *const refNamePtr = sam_hdr_tid2name(bamFileHeader_.get(), iRef);
 		if (refNamePtr == nullptr) {
 			continue;
 		}
@@ -1169,46 +1187,36 @@ std::vector<std::string> BAMfile::saveRemappedBAM(const std::string &outputBAMfi
 					readPositions.emplace_back(eachRead.first, eachRead.second.front()->core.pos);
 				}
 			);
-			uint32_t localRetry{0};
-			std::vector<std::string> localFailedReads{appendWithRetries(outputBAMfile, readPositions, refIt->second, nRetries)};
+			std::vector<std::string> localFailedReads{appendBAMrecords(outputBAMfile, readPositions, refIt->second)};
 			std::move( localFailedReads.begin(), localFailedReads.end(), std::back_inserter(failedReads) );
 		}
-		++iRef;
 	}
 
 	return failedReads;
 }
 
 std::vector<std::string> BAMfile::saveSortedRemappedBAM(const std::string &outputBAMfileName) const {
-	// we will be appen
-	std::unique_ptr<BGZF, BGZFhandleDeleter> outputBAMfile;
-
-	try {
-		outputBAMfile = openBGZFtoAppend(outputBAMfileName);
-	} catch (std::string &problem) {
-		throw std::move(problem);	
+	const std::unique_ptr<BGZF, BGZFhandleDeleter> outputBAMfile{openBGZFtoAppend(outputBAMfileName)};
+	if (outputBAMfile == nullptr) {
+		throw std::runtime_error( std::string("ERROR: failed to open the BAM file ")
+			+ outputBAMfileName + " for appending in "
+			+ std::string( static_cast<const char*>(__PRETTY_FUNCTION__) ) );
 	}
 
-	constexpr uint32_t nRetries{10};
-	uint16_t iRetry{0};
-	int32_t headerWriteResult{-1};
-	while ( (headerWriteResult < 0) && (iRetry < nRetries) ) {
-		headerWriteResult = bam_hdr_write( outputBAMfile.get(), bamFileHeader_.get() );
-		++iRetry;
-	}
+	const int32_t headerWriteResult{bam_hdr_write( outputBAMfile.get(), bamFileHeader_.get() )};
     if (headerWriteResult < 0) {
-        throw std::string("ERROR: failed to write the header for the output BAM file ")
+        throw std::runtime_error( std::string("ERROR: failed to write the header for the output BAM file ")
 			+ outputBAMfileName + " in "
             + std::string( static_cast<const char*>(__PRETTY_FUNCTION__) )
-			+ std::string( strerror(errno) ); // NOLINT
+			+ std::string( strerror(errno) ) ); // NOLINT
     }
 
 	std::vector<std::string> failedReads;
 	const int32_t nRef{sam_hdr_nref( bamFileHeader_.get() )};
-	int32_t iRef{0};
 	// save references/chromosomes in the same order as the original BAM file
-	while (iRef < nRef) {
-		const auto *const refNamePtr = sam_hdr_tid2name(bamFileHeader_.get(), iRef); 
+	// a for loop so that skipping a reference with no name still advances to the next one
+	for (int32_t iRef = 0; iRef < nRef; ++iRef) {
+		const auto *const refNamePtr = sam_hdr_tid2name(bamFileHeader_.get(), iRef);
 		if (refNamePtr == nullptr) {
 			continue;
 		}
@@ -1232,11 +1240,9 @@ std::vector<std::string> BAMfile::saveSortedRemappedBAM(const std::string &outpu
 					return firstPair.second < secondPair.second;
 				}
 			);
-			uint32_t localRetry{0};
-			std::vector<std::string> localFailedReads{appendWithRetries(outputBAMfile, readPositions, refIt->second, nRetries)};
+			std::vector<std::string> localFailedReads{appendBAMrecords(outputBAMfile, readPositions, refIt->second)};
 			std::move( localFailedReads.begin(), localFailedReads.end(), std::back_inserter(failedReads) );
 		}
-		++iRef;
 	}
 
 	return failedReads;

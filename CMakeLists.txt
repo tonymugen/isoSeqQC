@@ -119,19 +119,26 @@ endif()
 #
 # Find active available sanitizers
 #
+# check_cxx_compiler_flag only adds the flag to the compile step of its test program,
+# so the sanitizer flag must also be passed to the linker; without it the sanitizer runtime
+# is missing, the test program fails to link, and the sanitizer is reported as unavailable.
+# The result variables are named *_LINKS so that stale cached results from the old check are not reused.
 set(SANITIZER_LIST "")
 if(CMAKE_CXX_COMPILER_ID MATCHES ".*Clang" OR CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 	set(SANITIZERS "")
-	check_cxx_compiler_flag(-fsanitize=address    HAS_ADDRESS_SANITIZER)
-	check_cxx_compiler_flag(-fsanitize=leak       HAS_LEAK_SANITIZER)
+	set(CMAKE_REQUIRED_LINK_OPTIONS -fsanitize=address)
+	check_cxx_compiler_flag(-fsanitize=address ADDRESS_SANITIZER_LINKS)
+	set(CMAKE_REQUIRED_LINK_OPTIONS -fsanitize=leak)
+	check_cxx_compiler_flag(-fsanitize=leak    LEAK_SANITIZER_LINKS)
+	unset(CMAKE_REQUIRED_LINK_OPTIONS)
 	#check_cxx_compiler_flag(-fsanitize=undefined  HAS_UNDEFINED_SANITIZER)
-	if(${HAS_ADDRESS_SANITIZER})
+	if(ADDRESS_SANITIZER_LINKS)
 		list(APPEND SANITIZERS "address")
 	endif()
-	if(${HAS_LEAK_SANITIZER})
+	if(LEAK_SANITIZER_LINKS)
 		list(APPEND SANITIZERS "leak")
 	endif()
-	# weird linking errors wiht UBSAN
+	# weird linking errors with UBSAN
 	#if(${HAS_UNDEFINED_SANITIZER})
 	#	list(APPEND SANITIZERS "undefined")
 	#endif()
@@ -174,11 +181,6 @@ target_link_libraries(exoncoverage
 target_compile_options(exoncoverage
 	PRIVATE ${PROJECT_WARNINGS_CXX}
 )
-if(BUILD_TESTS)
-	target_compile_options(exoncoverage
-		PRIVATE -fsanitize=${SANITIZER_LIST}
-	)
-endif()
 set_target_properties(exoncoverage PROPERTIES
 	CXX_STANDARD_REQUIRED ON
 )
@@ -201,11 +203,6 @@ target_link_libraries(partialmaps
 target_compile_options(partialmaps
 	PRIVATE ${PROJECT_WARNINGS_CXX}
 )
-if(BUILD_TESTS)
-	target_compile_options(partialmaps
-		PRIVATE -fsanitize=${SANITIZER_LIST}
-	)
-endif()
 set_target_properties(partialmaps PROPERTIES
 	CXX_STANDARD_REQUIRED ON
 )
@@ -228,11 +225,6 @@ target_link_libraries(addremaps
 target_compile_options(addremaps
 	PRIVATE ${PROJECT_WARNINGS_CXX}
 )
-if(BUILD_TESTS)
-	target_compile_options(addremaps
-		PRIVATE -fsanitize=${SANITIZER_LIST}
-	)
-endif()
 set_target_properties(addremaps PROPERTIES
 	CXX_STANDARD_REQUIRED ON
 )
@@ -258,11 +250,6 @@ set_target_properties(isoseqAln PROPERTIES
 	POSITION_INDEPENDENT_CODE ON
 	CXX_STANDARD_REQUIRED ON
 )
-if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTS)
-	target_compile_options(isoseqAln
-		PRIVATE -fsanitize=${SANITIZER_LIST}
-	)
-endif()
 # no install for now
 
 # tests
@@ -285,4 +272,37 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTS)
 	include(CTest)
 	include(Catch)
 	catch_discover_tests(tests)
+endif()
+
+#
+# Sanitizers (only when building tests)
+#
+# Every first-party target is compiled with the sanitizers, and every executable is also linked with them
+# so that the sanitizer runtime is present. htslib is not instrumented, but the sanitizer runtime
+# still intercepts its memory allocation.
+if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTS)
+	if(SANITIZER_LIST)
+		message(STATUS "Sanitizers enabled: ${SANITIZER_LIST}")
+		set(sanitizedExecutables exoncoverage partialmaps addremaps tests)
+		target_compile_options(isoseqAln
+			PRIVATE -fsanitize=${SANITIZER_LIST} -fno-omit-frame-pointer
+		)
+		foreach(eachExecutable IN LISTS sanitizedExecutables)
+			target_compile_options(${eachExecutable}
+				PRIVATE -fsanitize=${SANITIZER_LIST} -fno-omit-frame-pointer
+			)
+			target_link_options(${eachExecutable}
+				PRIVATE -fsanitize=${SANITIZER_LIST}
+			)
+		endforeach()
+	else()
+		message(WARNING "No sanitizers available; tests will run without them")
+	endif()
+	# libstdc++ bounds checks (e.g., back() on an empty container) catch errors the sanitizers miss
+	# when the out-of-bounds access stays inside an object; this does not change the ABI
+	foreach(eachTarget IN ITEMS isoseqAln exoncoverage partialmaps addremaps tests)
+		target_compile_definitions(${eachTarget}
+			PRIVATE _GLIBCXX_ASSERTIONS
+		)
+	endforeach()
 endif()

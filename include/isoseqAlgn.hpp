@@ -271,8 +271,7 @@ namespace isaSpace {
 	/** \brief BAM file safe reader
 	 *
 	 * Temporarily sets read-only on the BAM file while reading from it.
-	 * This is because I observed that calls to some (unclear which) HTSL BAM file read function 
-	 * very rarely deletes the file instead of reading it.
+	 * This is to guarantee that no bug in the code can delete a user's data.
 	 * Restores permissions after closing.
 	 */
 	class BAMsafeReader {
@@ -327,8 +326,12 @@ namespace isaSpace {
 		 */
 		[[nodiscard]] std::pair<std::unique_ptr<bam1_t, BAMrecordDeleter>, int32_t> getNextRecord();
 	private:
-		/** \brief Retry count for file opening attempts */
-		static const uint16_t nRetries_;
+		/** \brief Release the file
+		 *
+		 * Restores the original file permissions, closes the file handle, and clears the stored header and file name.
+		 * Safe to call on an object with no open file.
+		 */
+		void releaseFile_() noexcept;
 		/** \brief BAM file handle */
 		BGZF *fileHandle_{nullptr};
 		/** \brief BAM header */
@@ -360,6 +363,8 @@ namespace isaSpace {
 		/** \brief Constructor with exon lines from a GFF file
 		 *
 		 * Uses lines exon from a GFF file that belong to the same gene.
+		 * Lines with fewer than nine fields, with start or end positions that are not positive integers,
+		 * or with the start after the end are skipped. Duplicate exons are kept once.
 		 *
 		 * \param[in] geneName gene name
 		 * \param[in] strand mRNA strand
@@ -488,7 +493,7 @@ namespace isaSpace {
 		/** \brief Get read coverage quality per exon 
 		 *
 		 * Use CIGAR information to extract alignment quality for each exon.
-		 * Quality is the fraction of reference nucleotides covered by matching read bases.
+		 * Quality is the fraction of reference nucleotides covered by aligned read bases.
 		 *
 		 * \param[in] alignment BAM alignment record
 		 * \return vector of alignment qualities, one per exon
@@ -498,7 +503,7 @@ namespace isaSpace {
 		/** \brief Get best read coverage quality per exon 
 		 *
 		 * Use CIGAR information, adding local secondary alignments, to extract alignment quality for each exon.
-		 * Quality is the fraction of reference nucleotides covered by matching read bases.
+		 * Quality is the fraction of reference nucleotides covered by aligned read bases.
 		 *
 		 * \param[in] alignment BAM alignment record
 		 * \return vector best alignment qualities, one per exon
@@ -523,8 +528,6 @@ namespace isaSpace {
 		 * `hts_pos_t` is `int64_t`
 		 */
 		std::vector< std::pair<hts_pos_t, hts_pos_t> > exonRanges_;
-		// TODO: to implement tracking transcripts, additional vector of iterators pointing to the next exon
-		// Keep the number the same and equal to the number of transcripts listed in the GFF
 	};
 
 	/** \brief Binomial BIC for a read window
@@ -756,7 +759,7 @@ namespace isaSpace {
 		[[nodiscard]] MappedReadMatchStatus getBestReferenceMatchStatus() const;
 		/** \brief Reference match status along the read 
 		 *
-		 * Parses CIGAR to track reference match/mismatch (1.0 for match, 0.0 for mismatch) status along the read,
+		 * Parses CIGAR to track reference alignment/misalignment (1.0 for match, 0.0 for mismatch) status along the read,
 		 * relating each read position to the corresponding reference base-1 nucleotide position.
 		 * The vector start begins at the position closest to the first exon start regardless of strand.
 		 *
@@ -776,6 +779,8 @@ namespace isaSpace {
 		 *
 		 * Returns sequence and printable ASCII quality scores separated by a newline, with a newline at the end.
 		 * Negative strand alignments are reverse-complemented to export the original strand.
+		 * The interval is truncated at the read end. Intervals with negative or inverted boundaries
+		 * (including the default-constructed interval) and those starting past the read end give an empty segment.
 		 *
 		 * \param[in] segmentBoundaries read interval to retrieve
 		 * \return sequence and quality
@@ -922,7 +927,7 @@ namespace isaSpace {
 		 * Only considers reads that are at least partially well mapped,
 		 * but have some interval(s) with low alignment quality.
 		 * Save unmapped portions to a FASTQ file.
-		 * If files with the same names exist it is overwritten.
+		 * If files with the same names exist they are overwritten.
 		 *
 		 * \param[in] outFilePair output file name
 		 * \param[in] windowParameters sliding window parameters
@@ -1017,9 +1022,9 @@ namespace isaSpace {
 		 * fixing CIGAR strings for the primaries.
 		 *
 		 * \param[in] remapBAMfileName name of the BAM file with re-mapped read portions
-		 * \param[in] remapIdentityCutoff fraction of sites in the remapped read that are identical to the reference
+		 * \param[in] remapAlignedFractionCutoff minimum aligned fraction of each remapped read portion
 		 */
-		void addRemaps(const std::string &remapBAMfileName, const float &remapIdentityCutoff);
+		void addRemaps(const std::string &remapBAMfileName, const float &remapAlignedFractionCutoff);
 		/** \brief Save the reads with re-alignments to a BAM file
 		 *
 		 * \param[in] outputBAMfileName output BAM file name

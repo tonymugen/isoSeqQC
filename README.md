@@ -84,9 +84,11 @@ FASTQ sequence identifier fields are read names, with read portion base-0 start 
   --input-bam        bam_file_name (input BAM file name; required).
   --remapped-bam     remapped_bam_file_name (BAM file with remapped read portions; required).
   --out              out_file_name (output BAM file name; required).
-  --remap-cutoff     identity cutoff for read portion remapping (defaults to 0.99).
+  --remap-cutoff     minimum aligned fraction of a remapped read portion (defaults to 0.99).
   --unsorted-output  if set (with no value), the output BAM file is unsorted (otherwise, sorted).
 ```
+
+The aligned fraction is the share of a remapped read portion's bases that are in `M` or `=` CIGAR operations. Bases in insertions, mismatches (`X`), or soft clips of the re-map count against it. Because `M` does not distinguish matches from mismatches, this is not sequence identity unless the aligner writes `=`/`X` operations.
 
 As with the other tools, running `addremaps` without flags prints the above list.
 

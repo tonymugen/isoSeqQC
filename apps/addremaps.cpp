@@ -28,6 +28,7 @@
  *
  */
 
+#include <exception>
 #include <string>
 #include <unordered_map>
 #include <iostream>
@@ -41,7 +42,7 @@ int main(int argc, char *argv[]) {
 		"  --input-bam        bam_file_name (input BAM file name; required).\n"
 		"  --remapped-bam     remapped_bam_file_name (BAM file with remapped read portions; required).\n"
 		"  --out              out_file_name (output BAM file name; required).\n"
-		"  --remap-cutoff     identity cutoff for read portion remapping (defaults to 0.99).\n"
+		"  --remap-cutoff     minimum aligned fraction of a remapped read portion (defaults to 0.99).\n"
 		"  --unsorted-output  if set (with no value), the output BAM file is unsorted (otherwise, sorted).\n";
 	try {
 		std::unordered_map <std::string, std::string> stringVariables;
@@ -67,8 +68,8 @@ int main(int argc, char *argv[]) {
 			std::cerr << "WARNING: failed to save " << failedReads.size() << " reads to the " << stringVariables.at("out") << " file\n";
 		}
 		return 0;
-	} catch(std::string &problem) {
-		std::cerr << problem << "\n";
+	} catch(const std::exception &problem) {
+		std::cerr << problem.what() << "\n";
 		std::cerr << cliHelp;
 		return 1;
 	}

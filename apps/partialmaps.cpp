@@ -28,6 +28,7 @@
  *
  */
 
+#include <exception>
 #include <string>
 #include <unordered_map>
 #include <iostream>
@@ -78,8 +79,8 @@ int main(int argc, char *argv[]) {
 		twoFileNames.fastqFileName = stringVariables.at("out-fastq");
 		bam2genome.saveUnmappedRegions(twoFileNames, windowParameters, nThreads);
 		return 0;
-	} catch(std::string &problem) {
-		std::cerr << problem << "\n";
+	} catch(const std::exception &problem) {
+		std::cerr << problem.what() << "\n";
 		std::cerr << cliHelp;
 		return 1;
 	}

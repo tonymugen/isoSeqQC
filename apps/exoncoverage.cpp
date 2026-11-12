@@ -28,6 +28,7 @@
  *
  */
 
+#include <exception>
 #include <string>
 #include <unordered_map>
 #include <iostream>
@@ -63,8 +64,8 @@ int main(int argc, char *argv[]) {
 		isaSpace::BAMtoGenome bam2genome(bamAndGFF);
 		bam2genome.saveReadCoverageStats(stringVariables.at("out"), nThreads);
 		return 0;
-	} catch(std::string &problem) {
-		std::cerr << problem << "\n";
+	} catch(const std::exception &problem) {
+		std::cerr << problem.what() << "\n";
 		std::cerr << cliHelp;
 		return 1;
 	}
